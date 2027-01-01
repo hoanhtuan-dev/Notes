@@ -1,778 +1,572 @@
-# Kiến trúc "LSP-Augmented Agent Harness" — Bản thiết kế toàn diện
+# Tinh chỉnh & Nâng cấp — LSP-Augmented Agent Harness (và biến thể Document Intelligence)
+
+Dưới đây là kết quả đọc, tinh chỉnh, nâng cấp tài liệu của bạn và bổ sung toàn bộ cấu trúc dự án + hướng dẫn cho agent khác triển khai.
 
 ---
 
-## I. MỤC TIÊU
+## PHẦN A — CÁC NÂNG CẤP CHÍNH (tóm tắt thay đổi so với bản gốc)
 
-### 1. Mục tiêu tối thượng
-Xây dựng một hệ thống mà AI agent có thể **hiểu, định vị, truy vết và thao tác trên codebase** với độ chính xác của một language server, đồng thời giữ chi phí token, thời gian đọc và số lượt gọi tool ở mức tối thiểu — biến code intelligence từ "tính năng editor" thành "dịch vụ nền tảng dùng chung cho mọi agent".
-
-### 2. Mục tiêu cụ thể (đo được)
-- **Tối ưu token:** giảm tổng token tiêu thụ cho cùng một task so với baseline grep/read, mục tiêu từ 5× đến hàng chục lần.
-- **Tối ưu thời gian:** giảm wall-clock bằng cách gộp nhiều truy vấn thành một lượt và loại bỏ cold-start của language server.
-- **Tối ưu số lượt tương tác:** giảm số tool call mỗi session bằng cách thay chuỗi grep/read bằng một context bundle duy nhất.
-- **Tăng độ chính xác ngữ nghĩa:** phân biệt tham chiếu thật với text match, hiểu interface/implementation, hiểu call graph.
-- **Khả mở rộng đa ngôn ngữ:** thêm ngôn ngữ mới chỉ bằng cách đăng ký provider, không sửa lõi.
-- **Khả tái sử dụng:** cùng một dịch vụ phục vụ nhiều client (Neovim, VSCode, CLI, CI) và nhiều agent framework.
-- **Khả quan sát:** mọi session có số liệu token, thời gian, lượt gọi để so sánh trước/sau.
-
-### 3. Mục tiêu phi chức năng
-- **Ổn định schema:** model chỉ thấy một tập operation cố định, không bị thay đổi khi nâng cấp backend.
-- **An toàn phạm vi:** chỉ truy cập trong workspace root, không rò rỉ nội dung ngoài phạm vi được phép.
-- **Khả kiểm chứng:** mỗi quyết định tối ưu token phải có benchmark đi kèm.
-- **Khả thay thế:** từng tầng có thể thay thế độc lập mà không phá vỡ tầng khác.
-
----
-
-## II. Ý TƯỞNG CỐT LÕI
-
-### 1. Ý tưởng trung tâm: "Capability Seam"
-Thay vì để agent gọi trực tiếp language server (JSON-RPC tuỳ ý), ta dựng một **đường nối năng lực (capability seam)** — một hợp đồng hẹp giữa agent và hệ thống code intelligence. Seam chỉ phơi ra một vài operation đọc đã được chuẩn hoá; mọi thứ phía sau seam (language server nào, process nào, cache ra sao) đều là chi tiết triển khai. Nhờ đó model có schema ổn định, hệ thống có thể tiến hoá mà không phá vỡ prompt.
-
-### 2. Ý tưởng "Precision Aid, không phải Replacement"
-LSP được định vị là **công cụ chính xác**, không phải công cụ duy nhất. Search và read vẫn là cách điều hướng mặc định; LSP được kích hoạt khi:
-- Text match mơ hồ (symbol phổ biến như `get`, `init`, `handle`).
-- Cần phân biệt tham chiếu thật và comment/string.
-- Trước khi thay đổi code cần biết definition, implementation, references.
-- Cần blast radius để đánh giá ảnh hưởng.
-
-Ngược lại, nếu không có guidance này trong mô tả tool, agent sẽ bỏ qua LSP và quay lại grep — mất toàn bộ lợi ích.
-
-### 3. Ý tưởng "Bản đồ dữ liệu" (Data Map / Code Map)
-Song song với LSP (trả lời từng câu hỏi đơn lẻ), ta xây một **bản đồ dữ liệu bền vững** về codebase: file, symbol, quan hệ gọi, quan hệ tham chiếu, phân loại test/non-test, tóm tắt ngắn. Bản đồ này:
-- Được xây một lần và cập nhật tăng dần khi file đổi.
-- Cho phép trả lời câu hỏi phức tạp (callers transitive, blast radius, dead code) mà không cần nhiều lượt LSP.
-- Là nền tảng để nén output và loại bỏ thông tin không liên quan.
-
-### 4. Ý tưởng "Context Bundle thay vì chuỗi truy vấn"
-Thay vì để agent tự ghép 10–20 lượt gọi (definition → hover → references → đọc file → references của từng kết quả…), ta gói sẵn **một bundle ngữ cảnh**: signature, callers, callees, blast radius, ghi chú test — trả trong một lượt. Đây là điểm tạo ra phần lớn tiết kiệm lượt gọi và thời gian.
-
-### 5. Ý tưởng "Nén thích ứng theo ngân sách"
-Mọi output tool đều chịu một **ngân sách token**. Khi vượt ngưỡng, compactor sẽ:
-- Chuyển từ JSON đầy đủ sang định dạng một dòng một mục.
-- Cắt tỉa theo mức ưu tiên (giữ định nghĩa, cắt tham chiếu ở file test nếu đang đánh giá blast radius cho non-test).
-- Loại bỏ symbol không có incoming edge (dead code) khỏi prompt.
-- Cache kết quả theo hash nội dung file để lần đọc lại gần như miễn phí.
-
-Nguyên tắc là **nén theo ngữ cảnh sử dụng**, không nén cơ học.
-
-### 6. Ý tưởng "Tầng ngữ cảnh editor là tầng thấp nhất, không phải nguồn sự thật"
-Editor (Neovim/VSCode) chỉ cung cấp **ngữ cảnh tức thời** (file đang mở, cursor, selection, diagnostics). Nguồn sự thật về code intelligence vẫn là LSP pool và symbol index phía sau. Nhờ tách bạch này, agent hoạt động được cả khi không có editor, và editor không trở thành điểm nghẽn.
-
-### 7. Ý tưởng "Tự xây chính sách, nhúng giao thức"
-Phần **quyết định giá trị** (seam, compactor, context bundle, blast radius, workflow) do ta tự xây vì nó gắn với schema và workflow riêng. Phần **hàng hóa** (JSON-RPC framing, MCP SDK, tree-sitter grammar, embedding model) được nhúng thư viện đã kiểm chứng. Ranh giới này giữ dự án vừa kiểm soát được vừa không phí công viết lại thứ đã có.
-
----
-
-## III. NGUYÊN TẮC THIẾT KẾ
-
-### 1. Nguyên tắc phân tầng (Layered Separation)
-Mỗi tầng chỉ biết tầng liền kề và chỉ làm một việc. Tầng giao thức không biết về token. Tầng nén token không biết về language server. Tầng index không gọi LLM. Tầng editor không giữ state lâu dài. Vi phạm nguyên tắc này là nguồn gốc của mọi khó bảo trì sau này.
-
-### 2. Nguyên tắc hợp đồng hẹp (Narrow Contract)
-Seam với model chỉ có một số operation cố định (đọc định nghĩa, đọc tham chiếu, đọc implementation, đọc hover). Không có đường thoát sang JSON-RPC tuỳ ý. Mọi yêu cầu mới phải đi qua quy trình thêm operation, không phải mở rộng tham số.
-
-### 3. Nguyên tắc "một lượt, một mục đích"
-Mỗi tool call phải trả về đúng thứ agent cần để quyết định bước tiếp theo, không hơn. Trả về `path:line` thay vì JSON đầy đủ; trả về signature thay vì thân hàm; trả về blast radius size thay vì danh sách đầy đủ nếu agent chỉ cần đánh giá mức độ ảnh hưởng.
-
-### 4. Nguyên tắc "cache theo nội dung, không theo thời gian"
-Cache key phải gồm workspace root và hash nội dung file (hoặc mtime kết hợp kích thước), không phải chỉ path. Nếu không, sau khi sửa file agent sẽ nhận kết quả cũ — sai lầm nguy hiểm hơn cả việc không cache.
-
-### 5. Nguyên tắc "tiến bộ được quan sát"
-Mỗi tầng phát ra số liệu: token vào/ra, số lượt gọi, thời gian, tỉ lệ cache hit, tỉ lệ fallback sang tree-sitter. Không có số liệu thì không có tối ưu; không có benchmark trước/sau thì không có bằng chứng.
-
-### 6. Nguyên tắc "thất bại mềm" (Graceful Degradation)
-Khi language server chưa sẵn sàng, khi file chưa được index, khi ngôn ngữ chưa có provider — hệ thống phải hạ cấp xuống tree-sitter hoặc search, không được treo hay trả lỗi chặn agent. Mỗi tầng có fallback rõ ràng.
-
-### 7. Nguyên tắc "process ấm, không process lạnh"
-Language server phải được giữ ấm giữa các session, tái sử dụng server đang chạy trong editor nếu có thể. Cold-start là kẻ thù của cả thời gian lẫn token (agent thường đọc lại nhiều thứ trong lúc chờ index).
-
-### 8. Nguyên tắc "an toàn theo phạm vi"
-Mọi truy vấn đều bị giới hạn trong workspace root đã khai báo. Đường dẫn ngoài workspace bị từ chối ở seam. Nội dung hover/docstring được coi là dữ liệu nhạy cảm khi chạy trong sandbox.
-
-### 9. Nguyên tắc "schema ổn định, backend tiến hoá"
-Model thấy một hợp đồng cố định. Bên dưới có thể đổi từ pygls sang JSON-RPC thuần, từ SQLite sang DuckDB, từ tree-sitter sang LSP thuần — miễn là hợp đồng không đổi.
-
-### 10. Nguyên tắc "tối ưu có ngưỡng"
-Không nén vụn. Chỉ kích hoạt compactor khi tiết kiệm vượt một ngưỡng đáng kể (ví dụ vài nghìn token), tránh làm mất thông tin vì tiết kiệm nhỏ.
-
----
-
-## IV. CẤU TRÚC HỆ THỐNG
-
-### Sơ đồ tầng (từ trên xuống)
-
-```
-┌──────────────────────────────────────────────────────────┐
-│  TẦNG 6 · EDITOR BRIDGE                                  │
-│  Đồng bộ ngữ cảnh tức thời từ Neovim / VSCode / CLI      │
-└────────────────────────┬─────────────────────────────────┘
-                         │
-┌────────────────────────▼─────────────────────────────────┐
-│  TẦNG 5 · AGENT TOOL LAYER (giao thức MCP)               │
-│  Phơi bày operation đọc đã chuẩn hoá cho model           │
-└────────────────────────┬─────────────────────────────────┘
-                         │
-┌────────────────────────▼─────────────────────────────────┐
-│  TẦNG 4 · QUERY ORCHESTRATOR + TOKEN COMPACTOR           │
-│  Gộp truy vấn, nén output, cache, cắt tỉa theo ngân sách │
-└───────────┬────────────────────────────┬─────────────────┘
-            │                            │
-┌───────────▼──────────────┐  ┌──────────▼─────────────────┐
-│  TẦNG 2 · SYMBOL INDEX   │  │  TẦNG 1 · LSP PROVIDER POOL│
-│  Bản đồ dữ liệu bền vững │  │  Language server ấm, đa NN │
-│  (file, symbol, edges)   │  │  (JSON-RPC, health-check)  │
-└──────────────────────────┘  └────────────────────────────┘
-
-        ┌─────────────────────────────────────┐
-        │  TẦNG 3 · SEMANTIC INDEX (tuỳ chọn) │
-        │  Embedding + vector search theo ý định│
-        └─────────────────────────────────────┘
-```
-
-### Mô tả từng tầng
-
-**Tầng 0 · Workspace**
-Quản lý `workspace root`, theo dõi thay đổi file, giữ snapshot tài liệu. Không chứa logic LSP, không chứa logic token. Là nền tảng để mọi tầng khác tham chiếu.
-
-**Tầng 1 · LSP Provider Pool**
-Spawn và giữ ấm language server theo ngôn ngữ; chuẩn hoá request/response; health-check và restart khi crash; đăng ký mapping extension → language. Không biết gì về token hay prompt. Có thể tái sử dụng server đang chạy trong editor.
-
-**Tầng 2 · Symbol Index / Code Map**
-Lưu trữ bền vững file, symbol, quan hệ gọi, quan hệ tham chiếu, phân loại test/non-test, tóm tắt ngắn. Cập nhật tăng dần khi file đổi. Cung cấp truy vấn graph (callers, callees, blast radius, dead code). Không gọi LLM.
-
-**Tầng 3 · Semantic Index (tuỳ chọn)**
-Embedding và tìm kiếm vector theo ý định ("token auth", "xử lý lỗi timeout"). Bổ sung cho LSP khi agent chưa biết symbol name. Không thay thế LSP; là lớp định tuyến mềm.
-
-**Tầng 4 · Query Orchestrator + Token Compactor**
-Nhận yêu cầu từ tầng tool, phân rã thành các truy vấn LSP/index, gộp kết quả thành bundle, nén theo ngân sách, cache theo nội dung, cắt tỉa dead code, giới hạn kích thước kết quả. Là nơi tập trung toàn bộ chính sách tối ưu token.
-
-**Tầng 5 · Agent Tool Layer**
-Phơi bày operation đọc cho model qua giao thức MCP: định nghĩa, tham chiếu, implementation, hover, context bundle, tìm kiếm ngữ nghĩa. Kiểm tra tham số, giới hạn phạm vi, chuẩn hoá mô tả tool để dẫn dắt agent dùng đúng chỗ.
-
-**Tầng 6 · Editor Bridge**
-Đồng bộ file đang mở, cursor, selection, diagnostics từ editor sang harness. Là tầng mỏng, không giữ state, không đóng vai trò language server. Có thể thay bằng ACP nếu harness hỗ trợ.
-
-### Luồng dữ liệu điển hình
-
-Một task sửa lỗi đi qua các tầng theo thứ tự:
-1. **Tầng 6** gửi ngữ cảnh editor (file đang mở, cursor).
-2. **Tầng 5** nhận yêu cầu từ agent, chuẩn hoá thành operation đọc.
-3. **Tầng 4** quyết định gọi tầng 2 hay tầng 1, gộp kết quả, nén.
-4. **Tầng 2 / Tầng 1** thực thi truy vấn, trả kết quả thô.
-5. **Tầng 4** nén và cache, trả về tầng 5.
-6. **Tầng 5** trả cho agent với schema ổn định.
-
-Nhờ tách bạch, agent có thể bỏ qua tầng 6 (chạy headless), tầng 3 có thể tắt (chỉ dùng LSP), tầng 2 có thể tạm mất (fallback tree-sitter) — hệ thống vẫn hoạt động.
-
----
-
-## V. CHIẾN LƯỢC TRIỂN KHAI
-
-### Giai đoạn 0 — Nền tảng
-Dựng LSP pool ấm và seam với một số operation đọc cố định. Mục tiêu: agent gọi được định nghĩa và tham chiếu thật, thay vì grep. Đo baseline token và thời gian ngay từ giai đoạn này.
-
-### Giai đoạn 1 — Bản đồ dữ liệu
-Dựng symbol index tối thiểu (file, symbol, quan hệ gọi) với fallback tree-sitter khi LSP chưa index xong. Mục tiêu: trả lời callers/callees mà không cần nhiều lượt LSP.
-
-### Giai đoạn 2 — Lớp tool cho model
-Phơi bày operation đọc qua giao thức MCP, kèm mô tả tool dẫn dắt agent dùng đúng chỗ. Mục tiêu: agent thực sự dùng LSP thay vì bỏ qua.
-
-### Giai đoạn 3 — Tối ưu token
-Dựng compactor, cache theo nội dung, context bundle, cắt tỉa dead code, giới hạn ngân sách. Mục tiêu: giảm mạnh token và số lượt gọi so với giai đoạn 2.
-
-### Giai đoạn 4 — Mở rộng
-Thêm semantic index (tuỳ chọn), editor bridge cho Neovim/VSCode, đo lường đầy đủ, tài liệu hoá workflow (impact → preview → apply → verify).
-
-Mỗi giai đoạn phải có **benchmark trước/sau** trên cùng một bộ task để chứng minh giá trị. Không chuyển giai đoạn khi chưa có số liệu.
-
----
-
-## VI. ĐO LƯỜNG VÀ TIÊU CHÍ THÀNH CÔNG
-
-### Chỉ số cần theo dõi
-- **Token vào / token ra** cho mỗi session và mỗi task.
-- **Số lượt gọi tool** mỗi session.
-- **Wall-clock** từ lúc nhận task đến khi hoàn thành.
-- **Tỉ lệ cache hit** ở tầng compactor.
-- **Tỉ lệ fallback** sang tree-sitter hoặc search.
-- **Tỉ lệ agent chọn LSP** so với search/read (đo hiệu quả của prompt guidance).
-- **Độ chính xác định vị** (so với kết quả LSP thuần).
-
-### Tiêu chí thành công
-- Giảm đáng kể token và lượt gọi so với baseline grep/read trên cùng bộ task.
-- Agent dùng LSP đúng chỗ (precision aid), không lạm dụng cũng không bỏ qua.
-- Thêm ngôn ngữ mới chỉ bằng đăng ký provider, không sửa lõi.
-- Hệ thống chạy được cả khi không có editor (headless) và cả khi có editor.
-- Mọi tầng có thể thay thế độc lập mà không phá vỡ hợp đồng với model.
-
----
-
-## VII. TỔNG KẾT TƯ TƯỞNG
-
-Toàn bộ thiết kế xoay quanh một câu: **"đưa code intelligence đến cho agent qua một hợp đồng hẹp, và tối ưu mọi thứ phía sau hợp đồng đó"**. Hợp đồng hẹp giữ cho model ổn định và dễ dẫn dắt; phía sau hợp đồng là một chuỗi tầng chuyên trách — pool language server ấm, bản đồ dữ liệu bền vững, orchestrator gộp truy vấn, compactor nén theo ngân sách, và một editor bridge mỏng chỉ để đồng bộ ngữ cảnh. Nguyên tắc xuyên suốt là phân tầng rõ ràng, tự xây chính sách, nhúng giao thức, cache theo nội dung, thất bại mềm, và tiến bộ phải quan sát được. Kết quả là một dịch vụ code intelligence có thể tái sử dụng cho mọi agent, mọi editor, mọi ngôn ngữ — và mỗi cải tiến đều có số liệu chứng minh giá trị token và thời gian.
-
-
-# Mô hình hoàn chỉnh: Go + TypeScript + agent-lsp
-
----
-
-## I. Tổng quan mô hình
-
-Mô hình này chia hệ thống thành **ba khối ngôn ngữ/runtime** với ranh giới rõ ràng:
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│  KHỐI 1 · AGENT & EDITOR (TypeScript)                           │
-│  - Agent runtime, workflow orchestration                        │
-│  - MCP client                                                   │
-│  - VSCode extension (editor bridge)                             │
-└──────────────────────────┬──────────────────────────────────────┘
-                           │  MCP stdio  |  WebSocket
-┌──────────────────────────▼──────────────────────────────────────┐
-│  KHỐI 2 · CODE INTELLIGENCE BACKEND (Go)                        │
-│  ┌─────────────────────────────────────────────────────────┐    │
-│  │  Seam + Orchestrator + Compactor (tự xây)               │    │
-│  │  - 4 operation đọc cố định                              │    │
-│  │  - Context bundle, blast radius                         │    │
-│  │  - Token budget, cache theo nội dung                    │    │
-│  └───────────────────────┬─────────────────────────────────┘    │
-│  ┌───────────────────────▼─────────────────────────────────┐    │
-│  │  agent-lsp/pkg/lsp + pkg/session (thư viện)             │    │
-│  │  - LSPClient, ServerManager                             │    │
-│  │  - Speculative execution                                │    │
-│  │  - SQLite cache, daemon broker                          │    │
-│  └───────────────────────┬─────────────────────────────────┘    │
-└──────────────────────────┼──────────────────────────────────────┘
-                           │  LSP JSON-RPC (stdio)
-┌──────────────────────────▼──────────────────────────────────────┐
-│  KHỐI 3 · LANGUAGE SERVERS (process con, bên ngoài)             │
-│  gopls · tsserver · pyright · rust-analyzer · jdtls ...         │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-**Ý tưởng cốt lõi:** TypeScript nói chuyện với **con người và agent**; Go nói chuyện với **language server và dữ liệu code**; agent-lsp cung cấp phần **hạ tầng LSP đã được kiểm chứng** để Go không phải tự xây lại từ đầu.
-
----
-
-## II. Phân vai chi tiết
-
-### Khối 1 · TypeScript — lớp tiêu thụ và tích hợp
-
-| Thành phần | Vai trò | Vì sao TypeScript |
+| # | Vấn đề trong bản gốc | Nâng cấp |
 |---|---|---|
-| **Agent runtime** | Điều phối LLM, quản lý conversation, gọi MCP tool | SDK agent framework (Anthropic, LangChain.js) chủ yếu bằng TypeScript |
-| **MCP client** | Kết nối tới Go backend qua stdio | `@modelcontextprotocol/sdk` là SDK Tier 1 |
-| **VSCode extension** | Lấy `documentSymbol`, `diagnostics`, `selection`; gửi context | Cùng ngôn ngữ với VSCode API, hệ sinh thái LSP phong phú nhất |
-| **Workflow / skills** | Chuỗi `impact → preview → apply → verify` | Thay đổi nhanh, cần hệ sinh thái npm |
-
-**TypeScript không làm:** LSP pool, symbol index, compactor, xử lý file watcher, quản lý process language server.
-
-**Điểm mấu chốt:** TypeScript là **client mỏng**. Nó không giữ state bền vững, không quản lý process, không quyết định chiến lược nén token. Mọi thứ nặng nằm ở Go.
-
-### Khối 2 · Go — lõi code intelligence
-
-| Thành phần | Vai trò | Vì sao Go |
-|---|---|---|
-| **Seam với model** (tự xây) | 4 operation đọc cố định: definition, references, implementation, hover | Hợp đồng với model phải do bạn kiểm soát |
-| **Query Orchestrator** (tự xây) | Gộp truy vấn, gọi agent-lsp, trả bundle | Logic quyết định giá trị token |
-| **Token Compactor** (tự xây) | GCF, cache theo nội dung, cắt tỉa dead code | Phụ thuộc schema index riêng |
-| **Context Bundle Builder** (tự xây) | Callers, callees, blast radius trong một call | Gắn với schema `edges` của bạn |
-| **MCP Server** (`go-sdk`) | Phơi bày tool qua MCP protocol | SDK chính thức Tier 1 |
-| **LSP Client** (agent-lsp `pkg/lsp`) | Spawn, JSON-RPC, quản lý vòng đời server | Đã được kiểm chứng, tránh bug concurrency |
-| **Speculative Engine** (agent-lsp `pkg/session`) | Simulate-before-apply | Workflow preview có sẵn |
-| **SQLite Cache** (agent-lsp) | Cache reference keyed theo content hash | Không phải tự xây lại |
-
-**Go làm tất cả những gì chạy thường trực, cần đồng thời cao, cần cold-start thấp.**
-
-### Khối 3 · Language Servers — tài nguyên ngoài
-
-Không do bạn viết. Go backend quản lý vòng đời của chúng thông qua agent-lsp:
-- `gopls` cho Go
-- `tsserver` cho TypeScript/JavaScript
-- `pyright` cho Python
-- `rust-analyzer` cho Rust
-- `jdtls` cho Java
-- … (agent-lsp hỗ trợ 33 ngôn ngữ đã qua CI)
+| 1 | Có lỗi chính tả ("số liệou"), thiếu định nghĩa thuật ngữ ("GCF") | Sửa lỗi; định nghĩa rõ **GCF** = *Grouped Compact Format* (định dạng nén 1 dòng/mục, xem §A.4) |
+| 2 | "4 operation đọc cố định" không có JSON schema | Bổ sung **hợp đồng chi tiết** (request/response/error) cho từng operation |
+| 3 | Chưa có **data model** cho Symbol Index và Document Index | Bổ sung **SQLite schema** cụ thể |
+| 4 | "Graceful Degradation" mô tả bằng lời, chưa có ma trận | Bổ sung **Fallback Matrix** (lỗi nào → fallback nào) |
+| 5 | Chưa có **config schema** | Bổ sung `harness.yaml` với đầy đủ field |
+| 6 | Chưa có **observability spec** | Bổ sung metrics + log format + benchmark protocol |
+| 7 | Chưa có **test strategy** | Bổ sung unit/integration/e2e/benchmark checklist |
+| 8 | Chưa có **ADRs** | Bổ sung nơi ghi quyết định kiến trúc |
+| 9 | "Dạng A vs Dạng B" thiếu tiêu chí chuyển đổi cụ thể | Bổ sung **gate criteria** để chuyển phase |
+| 10 | Chưa có **AGENTS.md** để agent khác onboard | Bổ sung template hoàn chỉnh |
+| 11 | Document Intelligence: "claim–evidence" chưa có schema | Bổ sung schema cho navigation tree + claim leaf |
+| 12 | Chưa có **chiến lược versioning** cho schema tool | Bổ sung: schema versioned qua `seam_version` + migration policy |
 
 ---
 
-## III. Vai trò chính xác của agent-lsp
+## PHẦN B — HỢP ĐỒNG CHI TIẾT (Seam Contract)
 
-agent-lsp xuất hiện trong mô hình ở **một trong hai dạng**, và cần quyết định rõ dùng dạng nào:
+### B.1. Seam versioning
+- Mỗi response có field `seam_version: "1.0"`.
+- Breaking change → bump major, giữ endpoint cũ song song 2 phiên bản.
+- Model prompt ghi rõ `seam_version` — không phụ thuộc backend version.
 
-### Dạng A · Thư viện Go (khuyến nghị)
+### B.2. Operation 1 — `lsp_definition`
 
-```
-Go backend (binary của bạn)
-├── Seam + Orchestrator + Compactor  ← bạn viết
-├── MCP Server                        ← bạn viết (go-sdk)
-└── agent-lsp/pkg/lsp                 ← thư viện
-    └── agent-lsp/pkg/session         ← thư viện (nếu cần speculative)
-```
-
-**Đặc điểm:**
-- Import `pkg/lsp` và `pkg/types`; optionally `pkg/session`.
-- agent-lsp cung cấp `LSPClient`, `ServerManager`, `ClientResolver`, cache SQLite, daemon broker, file watcher.
-- Bạn tự xây seam, orchestrator, compactor, context bundle — phần quyết định giá trị token.
-- Schema tool với model do **bạn kiểm soát hoàn toàn**.
-
-**Khi nào chọn:** Bạn muốn xây lõi riêng, kiểm soát schema, nhưng không muốn viết lại LSP client.
-
-### Dạng B · MCP server độc lập
-
-```
-Agent (TypeScript)
-    │ MCP stdio
-    ▼
-agent-lsp binary (Go)          ← chạy như process riêng
-    ├── 66 tool có sẵn
-    ├── GCF compaction có sẵn
-    └── LSP client + cache
+**Request**
+```json
+{ "path": "src/auth/token.ts", "line": 42, "character": 10, "workspace_root": "/repo" }
 ```
 
-**Đặc điểm:**
-- Agent kết nối trực tiếp tới agent-lsp như một MCP server.
-- Không cần viết Go backend riêng — chỉ cần TypeScript agent.
-- Nhận đủ 66 tool có sẵn (blast_radius, safe_apply_edit, context bundle…).
-- Schema tool do agent-lsp quyết định.
-
-**Khi nào chọn:** Bạn muốn đi nhanh, chấp nhận schema có sẵn, không cần kiểm soát từng tool.
-
-### So sánh
-
-| Tiêu chí | Dạng A · Thư viện | Dạng B · MCP server |
-|---|---|---|
-| Kiểm soát schema tool | **Hoàn toàn** | Hạn chế |
-| Công sức xây | Trung bình | Thấp |
-| Rủi ro API breaking change | Có (pin version) | Thấp |
-| Tùy biến compactor / context bundle | **Có** | Không |
-| Tận dụng 66 tool có sẵn | Một phần | **Đầy đủ** |
-| Phù hợp với kiến trúc "seam hẹp" | **Có** | Không hoàn toàn |
-
-**Khuyến nghị:** Bắt đầu bằng **Dạng B** để đi nhanh và học cách agent dùng LSP thực tế. Khi đã hiểu rõ workflow và muốn tối ưu sâu (compactor riêng, schema 4 operation, context bundle theo domain), chuyển sang **Dạng A**.
-
----
-
-## IV. Các đường giao tiếp
-
-### 4.1. Agent ↔ Backend: MCP qua stdio
-
-```
-TypeScript agent  ──stdin/stdout──►  Go MCP server
-```
-
-- Transport đơn giản, không cần port, không cần auth.
-- Một process agent ↔ một process backend.
-- Agent khởi động backend bằng `StdioClientTransport`.
-- Schema tool khớp giữa hai phía; validate ở cả hai.
-
-### 4.2. Editor ↔ Backend: WebSocket
-
-```
-VSCode extension (TS)  ──WebSocket──►  Go backend
-Neovim plugin (Lua)    ──WebSocket──►  Go backend
-```
-
-- Editor kết nối thường trực, có thể reconnect.
-- Dữ liệu là JSON thuần (không cần `Content-Length` framing).
-- Go backend dùng `lspbridge`-style relay nếu cần chuyển tiếp LSP traffic.
-- Editor chỉ gửi **ngữ cảnh** (file, cursor, selection, diagnostics) — không gửi request LSP trực tiếp.
-
-### 4.3. Backend ↔ Language Server: LSP qua stdio
-
-```
-Go backend  ──LSP JSON-RPC (stdio)──►  gopls / tsserver / pyright / …
-```
-
-- Do agent-lsp `pkg/lsp` đảm nhận hoàn toàn.
-- Bạn không cần biết chi tiết framing, request correlation, server-initiated request.
-- agent-lsp quản lý vòng đời: spawn, health-check, restart, shutdown.
-
-### 4.4. Khi nào cần gRPC
-
-Chỉ khi cần **streaming hai chiều với độ trễ thấp** giữa Go backend và TypeScript agent — ví dụ nếu agent cần nhận update liên tục từ backend (progress của long-running index). Với use case thông thường, MCP stdio là đủ.
-
----
-
-## V. Luồng dữ liệu điển hình
-
-### Task: "Sửa lỗi xử lý token trong module auth"
-
-```
-┌─ TypeScript Agent ─────────────────────────────────────────────┐
-│ 1. Nhận task từ người dùng                                     │
-│ 2. Gọi MCP tool: semantic_search("token auth")                 │
-│ 3. Gọi MCP tool: lsp_context_bundle(symbol_id, depth=2)        │
-│ 4. Đọc source của 2–3 file thực sự cần                         │
-│ 5. gọi MCP tool: safe_apply_edit (preview)                     │
-│ 6. Đọc diagnostic delta, quyết định commit hay discard         │
-└─────────────────────────┬──────────────────────────────────────┘
-                          │ MCP stdio
-┌─ Go Backend ────────────▼──────────────────────────────────────┐
-│ 2a. semantic_search → symbol index (SQLite) → ranked symbols   │
-│ 3a. context_bundle → gọi agent-lsp pkg/lsp:                    │
-│     - GetDefinition / GetReferences / GetCallHierarchy         │
-│     - agent-lsp trả về Location[]                              │
-│     - Orchestrator gộp thành bundle: signature + callers +     │
-│       callees + blast_radius_size                              │
-│     - Compactor nén theo ngân sách, cache theo content hash    │
-│ 5a. safe_apply_edit → agent-lsp pkg/session:                   │
-│     - ApplyEdit trong bộ nhớ                                   │
-│     - Evaluate diagnostic delta                                │
-│     - Trả về NetDelta cho agent quyết định                     │
-└─────────────────────────┬──────────────────────────────────────┘
-                          │ LSP JSON-RPC
-┌─ gopls / tsserver ──────▼──────────────────────────────────────┐
-│ Nhận request, trả về definition/references/diagnostics         │
-└────────────────────────────────────────────────────────────────┘
-```
-
-**Điểm mấu chốt:** Agent chỉ gọi **5–6 tool call** cho một task thay vì 20+ grep/read. Mỗi tool call đã được gộp sẵn ở Go backend, nén sẵn theo ngân sách, cache sẵn nếu có thể.
-
----
-
-## VI. Những gì tự xây và những gì nhúng
-
-| Thành phần | Tự xây | Nhúng | Lý do |
-|---|---|---|---|
-| **Seam với model** | ✅ | | Hợp đồng phải do bạn kiểm soát |
-| **Token Compactor** | ✅ | | Phụ thuộc schema index và workflow riêng |
-| **Context Bundle Builder** | ✅ | | Gắn với schema `edges` của bạn |
-| **Blast Radius / Dead-code pruning** | ✅ | | Logic graph trên index riêng |
-| **MCP Server** | | ✅ `go-sdk` | SDK chính thức, protocol đầy đủ |
-| **MCP Client** | | ✅ `@modelcontextprotocol/sdk` | SDK chính thức |
-| **LSP Client** | | ✅ `agent-lsp/pkg/lsp` | Đã được kiểm chứng, tránh bug concurrency |
-| **Speculative Engine** | | ✅ `agent-lsp/pkg/session` | Workflow preview có sẵn |
-| **SQLite Cache** | | ✅ `agent-lsp` | Cache reference theo content hash |
-| **Symbol Index** | Một phần | Một phần | Schema riêng, dùng `database/sql` + SQLite driver |
-| **Tree-sitter fallback** | Một phần | ✅ `go-tree-sitter` | Grammar đã có sẵn |
-| **Editor Bridge** | ✅ VSCode extension | | Cần tích hợp context cụ thể |
-| **Workflow / Skills** | ✅ | | Chính sách, không phải giao thức |
-
-**Nguyên tắc:** tự xây **chính sách** (quyết định giá trị token, schema model); nhúng **giao thức và hạ tầng** (JSON-RPC, MCP, LSP client, cache).
-
----
-
-## VII. Mô hình triển khai
-
-### 7.1. Cấu trúc repo đề xuất
-
-```
-agent-harness/
-├── go/                              # Khối Go backend
-│   ├── cmd/
-│   │   └── harness-mcp/             # Entry point MCP server
-│   ├── internal/
-│   │   ├── seam/                    # 4 operation đọc cố định
-│   │   ├── orchestrator/            # Query orchestration
-│   │   ├── compactor/               # Token compactor (GCF, cache)
-│   │   ├── bundle/                  # Context bundle, blast radius
-│   │   ├── index/                   # Symbol index (SQLite)
-│   │   ├── tools/                   # MCP tool definitions (go-sdk)
-│   │   └── lspadapter/              # Wrapper mỏng quanh agent-lsp
-│   └── go.mod                       # pin agent-lsp version
-├── ts/                              # Khối TypeScript
-│   ├── agent/                       # Agent runtime
-│   ├── mcp-client/                  # MCP client wrapper
-│   ├── vscode-ext/                  # VSCode extension
-│   └── package.json
-└── docs/
-    ├── architecture.md
-    ├── seam-contract.md             # Hợp đồng với model
-    └── benchmarks.md                # Trước/sau
-```
-
-### 7.2. Wrapper mỏng quanh agent-lsp
-
-**Quan trọng:** đừng import `agent-lsp/pkg/lsp` trực tiếp ở khắp nơi trong codebase. Thay vào đó, tạo `internal/lspadapter` định nghĩa interface riêng của bạn:
-
-```
-type LspClient interface {
-    Definition(ctx, path, pos) ([]Location, error)
-    References(ctx, path, pos) ([]Location, error)
-    Implementation(ctx, path, pos) ([]Location, error)
-    Hover(ctx, path, pos) (string, error)
-    Close(ctx) error
+**Response**
+```json
+{
+  "seam_version": "1.0",
+  "symbol": { "name": "verifyToken", "kind": "function", "signature": "verifyToken(tok: string): Claims" },
+  "locations": [ { "path": "src/auth/token.ts", "range": { "start": {"line":12,"character":0}, "end": {"line":48,"character":1} } } ],
+  "cache": "hit" | "miss" | "stale",
+  "compacted": true,
+  "token_count": 87
 }
 ```
 
-`agent-lsp/pkg/lsp` triển khai interface này. Lợi ích:
-- Nếu agent-lsp có breaking change trong `pkg/`, chỉ sửa một chỗ.
-- Nếu sau này muốn thay bằng implementation khác (tự viết, hoặc `pygls` qua bridge), không phải sửa toàn codebase.
-- Test dễ hơn — mock interface là xong.
+**Errors**: `OUT_OF_WORKSPACE`, `SYMBOL_NOT_FOUND`, `LSP_UNAVAILABLE`, `FILE_UNINDEXED`.
 
-### 7.3. Pin version và theo dõi changelog
+### B.3. Operation 2 — `lsp_references`
+Giống definition nhưng `locations[]` có `is_definition`, `is_declaration`, `in_test: bool`.
+Tham số thêm: `include_declaration: bool` (default true), `max_results: int` (default 200, cap 1000).
 
-agent-lsp ở v0.30.x, release liên tục, `pkg/` là re-export layer của `internal/`. Trong `go.mod`:
+### B.4. Operation 3 — `lsp_implementation`
+`locations[]` kèm `subtype: "implementation" | "override" | "subtype"`.
 
+### B.5. Operation 4 — `lsp_hover`
+```json
+{ "seam_version": "1.0", "markdown": "…", "range": {…}, "token_count": 23 }
 ```
-require github.com/blackwell-systems/agent-lsp v0.30.1
+Hover text bị cắt theo `hover_max_tokens` (default 120).
+
+### B.6. Operation 5 — `context_bundle` (composite — điểm nhấn tối ưu)
+**Request**: `{ symbol_id, depth: 1|2, include_tests: bool, budget_tokens: int }`
+**Response** (đã nén theo GCF):
 ```
-
-Khi nâng cấp, đọc changelog và chạy lại benchmark trước/sau — vì thay đổi nhỏ trong LSP client có thể ảnh hưởng hành vi của agent (ví dụ thay đổi thứ tự trả về Location có thể làm agent chọn sai file).
-
-### 7.4. Binary duy nhất, không runtime cho backend
-
-Go backend biên dịch thành **một binary tĩnh** (dùng `modernc.org/sqlite` thay vì driver cgo). Triển khai trên Linux chỉ cần:
-
+symbol: verifyToken | fn | src/auth/token.ts:12
+sig: verifyToken(tok: string): Claims
+callers(4): login:88, middleware/auth:34, refresh:21, test/auth.test:15[test]
+callees(2): parseJWT:5, isExpired:40
+blast_radius: 7 files, 12 symbols, 2 tests | risk: MEDIUM
+recent_changes: 3 commits (7d)
 ```
-./harness-mcp --workspace /path/to/project
-```
+`token_count` là bắt buộc trong response.
 
-TypeScript agent kết nối qua stdio. Không cần cài Node cho backend, không cần Docker, không cần quản lý runtime.
+### B.7. Operation 6 — `semantic_search` (tuỳ chọn, Tầng 3)
+**Request**: `{ query, k: 10, filters: { path_glob, language, is_test } }`
+**Response**: ranked list `{ symbol_id, path, score, snippet }`, snippet ≤ 20 tokens.
 
----
+### B.8. Operation 7 — `safe_apply_edit` (speculative, dùng `pkg/session`)
+**Request**: `{ edits: [{ path, range, new_text }] }`
+**Response**: `{ applied: bool, preview_diff_hash, diagnostic_delta: {errors: -2, warnings: +1}, rolled_back: false }`.
 
-## VIII. Mô hình phát triển
+### B.9. Ma trận fallback (Graceful Degradation)
 
-### 8.1. Giai đoạn 0 — PoC với Dạng B (agent-lsp MCP server độc lập)
-
-- Chạy agent-lsp như một MCP server độc lập.
-- Viết TypeScript agent kết nối tới nó.
-- Đo baseline: token, tool call, wall-clock trên 10–20 task thực tế.
-- **Mục tiêu:** hiểu agent thực sự dùng tool nào, workflow nào hiệu quả, workflow nào lãng phí.
-
-### 8.2. Giai đoạn 1 — Chuyển sang Dạng A (thư viện Go)
-
-- Dựng Go backend mới với `agent-lsp/pkg/lsp` làm LSP client.
-- Seam 4 operation đọc cố định.
-- MCP server với `go-sdk`.
-- TypeScript agent chuyển từ agent-lsp MCP server sang backend của bạn.
-- **Mục tiêu:** kiểm soát schema tool, bắt đầu tối ưu token.
-
-### 8.3. Giai đoạn 2 — Compactor và Context Bundle
-
-- Xây compactor (GCF, cache theo content hash).
-- Xây context bundle (callers + callees + blast radius trong một call).
-- Dead-code pruning.
-- **Mục tiêu:** giảm mạnh token và số tool call so với giai đoạn 1.
-
-### 8.4. Giai đoạn 3 — Speculative Engine và VSCode Extension
-
-- Dùng `agent-lsp/pkg/session` cho speculative editing.
-- Xây VSCode extension kết nối qua WebSocket.
-- Thêm semantic index (tuỳ chọn).
-- **Mục tiêu:** workflow `impact → preview → apply → verify` hoàn chỉnh; tích hợp editor mượt.
-
-### 8.5. Giai đoạn 4 — Đo lường và tối ưu liên tục
-
-- Benchmark trước/sau trên cùng bộ task.
-- Log `tokens_in/out`, `tool_calls`, `wall_time`, `cache_hit_rate`, `fallback_rate`, `lsp_selection_rate`.
-- Điều chỉnh prompt guidance cho tool dựa trên số liệu (agent chọn LSP hay grep? vì sao?).
-- **Mục tiêu:** mỗi cải tiến đều có số liệu chứng minh.
-
----
-
-## IX. Nguyên tắc xuyên suốt mô hình
-
-### 9.1. Phân tầng rõ ràng
-TypeScript không nói chuyện với language server. Go không nói chuyện với LLM. Editor không giữ state bền vững.
-
-### 9.2. Một chiều phụ thuộc
-```
-TypeScript agent  →  Go backend  →  agent-lsp  →  language server
-```
-Không có phụ thuộc ngược. Nếu cần luồng ngược (ví dụ language server push diagnostic), nó đi qua `agent-lsp` → Go backend → MCP notification → TypeScript agent.
-
-### 9.3. Hợp đồng hẹp với model
-Seam chỉ phơi ra 4 operation đọc cố định. Không escape JSON-RPC. Schema ổn định qua các phiên bản backend.
-
-### 9.4. Chính sách tự xây, giao thức nhúng
-Seam, compactor, context bundle, workflow — tự xây. JSON-RPC, MCP, LSP client, SQLite, tree-sitter — nhúng.
-
-### 9.5. Wrapper mỏng quanh agent-lsp
-Không import trực tiếp `agent-lsp/pkg/lsp` khắp codebase. Luôn đi qua `internal/lspadapter` với interface riêng.
-
-### 9.6. Pin version, đo trước/sau khi nâng cấp
-agent-lsp đang tiến hoá nhanh. Mỗi lần nâng cấp phải có benchmark chứng minh không làm giảm chất lượng.
-
-### 9.7. Thất bại mềm
-Language server crash → agent-lsp restart. LSP chưa index xong → fallback tree-sitter. Cache thiếu → query trực tiếp. Backend chết → TypeScript agent báo lỗi rõ ràng, không treo.
-
-### 9.8. Binary tĩnh, không runtime cho backend
-Go backend là một binary duy nhất. Triển khai trên Linux chỉ cần copy file và chạy.
-
----
-
-## X. Bảng tóm tắt toàn mô hình
-
-| Khía cạnh | Quyết định |
-|---|---|
-| **Ngôn ngữ lõi** | Go (một binary duy nhất) |
-| **Ngôn ngữ tích hợp** | TypeScript (agent, MCP client, VSCode extension) |
-| **Thư viện LSP** | `agent-lsp/pkg/lsp` (Dạng A) hoặc agent-lsp MCP server (Dạng B) |
-| **MCP Server** | Go, dùng `github.com/modelcontextprotocol/go-sdk` |
-| **MCP Client** | TypeScript, dùng `@modelcontextprotocol/sdk` |
-| **Transport Agent ↔ Backend** | MCP stdio |
-| **Transport Editor ↔ Backend** | WebSocket |
-| **Transport Backend ↔ LSP** | LSP JSON-RPC stdio (do agent-lsp xử lý) |
-| **Schema tool với model** | 4 operation đọc cố định (seam tự xây) |
-| **Tối ưu token** | Compactor tự xây + cache agent-lsp |
-| **Speculative editing** | `agent-lsp/pkg/session` |
-| **Triển khai Linux** | Binary tĩnh, không cần Node runtime cho backend |
-| **Giai đoạn đầu** | Dạng B (đi nhanh, học workflow) |
-| **Giai đoạn sau** | Dạng A (kiểm soát schema, tối ưu token sâu) |
-| **Wrapper bắt buộc** | `internal/lspadapter` với interface riêng |
-| **Pin version** | `agent-lsp v0.30.1` trong `go.mod` |
-| **Đo lường** | Token, tool call, wall-clock, cache hit, fallback rate |
-
----
-
-## XI. Tóm tắt tư tưởng
-
-Mô hình Go + TypeScript + agent-lsp giải quyết đúng bài toán đã đặt ra ở đầu: **đưa code intelligence đến cho agent qua một hợp đồng hẹp, đồng thời tối ưu token và thời gian phía sau hợp đồng đó**, mà không phải viết lại những thứ đã có người làm tốt.
-
-- **TypeScript** đảm nhận phần giao tiếp với con người và agent — nơi hệ sinh thái SDK phong phú nhất và tốc độ phát triển quan trọng hơn hiệu năng thô.
-- **Go** đảm nhận phần chạy thường trực — LSP pool, symbol index, compactor, MCP server — nơi hiệu năng, cold-start thấp và quản lý đồng thời là yếu tố quyết định.
-- **agent-lsp** cung cấp hạ tầng LSP đã được kiểm chứng — LSP client, speculative engine, SQLite cache, daemon broker — để Go không phải viết lại từ đầu và không mắc phải những bug concurrency mà bất kỳ ai viết LSP client cũng gặp.
-- **Seam, compactor, context bundle, workflow** vẫn do bạn tự xây — vì đó là nơi tạo ra giá trị khác biệt và là hợp đồng với model.
-
-Kết quả là một hệ thống **vừa nhanh vừa kiểm soát được**, triển khai gọn trên Linux, mở rộng đa ngôn ngữ bằng cách đăng ký provider, và mỗi cải tiến đều có số liệou chứng minh giá trị token và thời gian.
-
-LSP không còn phù hợp trực tiếp khi dự án là kho dữ liệu hoặc tài liệu — nhưng **vai trò của LSP vẫn cần được thay thế**, chỉ là bằng một lớp khác: **Document Intelligence / Knowledge Compilation**. Mô hình Go + TypeScript vẫn giữ nguyên; thứ thay đổi là lớp “code intelligence backend” được đổi thành “document intelligence backend”.
-
----
-
-## 1. Vì sao LSP không dùng được cho tài liệu, và cái gì thay thế nó
-
-LSP được thiết kế cho **ngôn ngữ có cú pháp hình thức**: định nghĩa, tham chiếu, implementation, hover — tất cả đều dựa trên AST và symbol table. Tài liệu (PDF, DOCX, Markdown, HTML) không có AST theo nghĩa đó, không có “định nghĩa” hay “tham chiếu” theo nghĩa lập trình.
-
-Nhưng **nhu cầu của agent thì vẫn giống hệt**: định vị thông tin liên quan, truy vết ngữ cảnh, hiểu cấu trúc, trả lời “cái này liên quan đến cái gì” mà không phải đọc toàn bộ kho. Điều này được giải quyết bằng **Knowledge Compilation** — một lớp “supply” biến tài liệu thô thành cấu trúc mà agent tiêu thụ được. Nghiên cứu “Context as Infrastructure” mô tả chính xác khoảng trống này: một harness chỉ với BM25/grep đã trả lời đúng 85% BrowseComp-Plus và 91% multi-hop FRAMES, nhưng **lãng phí context** vì lặp truy vấn, đọc lại tài liệu, nhồi đoạn không dùng. Lớp còn thiếu là **knowledge compilation**: ingestion pipeline dùng LLM để làm giàu tài liệu bằng những thứ không chunk nào chứa một mình — cây điều hướng với lá claim–evidence, entity graph, timeline, ontology, wiki, memory.
-
-Nói ngắn: **LSP trả lời “symbol này định nghĩa ở đâu”**; **knowledge compilation trả lời “claim này được chứng minh bởi đoạn nào, trong tài liệu nào, liên quan đến tài liệu nào khác”**.
-
----
-
-## 2. Bảng ánh xạ: LSP operation ↔ Document Intelligence operation
-
-| LSP (code) | Tương đương cho tài liệu | Cơ chế |
+| Trigger | Fallback tầng | Hành vi |
 |---|---|---|
-| `textDocument/definition` | **Định vị section/chunk nguồn** | Heading tree + chunk index, trả `doc_id:section:lines` |
-| `textDocument/references` | **Cross-reference / citation** | Wikilink, hyperlink, frontmatter `related_to`, trích dẫn |
-| `textDocument/implementation` | **Tài liệu triển khai / áp dụng** | Edge “policy → SOP → procedure”, “claim → evidence” |
-| `textDocument/hover` | **Metadata + tóm tắt chunk** | Title, author, date, tags, abstract, tóm tắt do LLM sinh |
-| `workspace/symbol` | **Tìm theo heading / entity / tag** | FTS + vector + graph traversal |
-| **Blast radius** (call graph) | **Impact analysis** | “Nếu sửa policy này, tài liệu nào bị ảnh hưởng” — graph edge `references`/`governs` |
-| **Call hierarchy** | **Citation / provenance chain** | Truy vết claim → evidence → nguồn gốc |
-| **Dead code pruning** | **Dead document / drift detection** | Tài liệu không có incoming edge, hoặc lệch status/review_due |
+| LSP server chưa spawn xong | Tree-sitter parser | Trả lời từ AST tĩnh, `cache: "cold"`, `fallback: "tree-sitter"` |
+| LSP crash / timeout 5s | Restart LSP (max 3×) | Nếu vẫn fail → tree-sitter |
+| File chưa index | Tầng 2 index miss → gọi LSP on-demand | Đánh dấu `stale: true` |
+| Symbol index DB corrupt | Rebuild incremental từ git | Trong lúc rebuild → fallback direct LSP |
+| Workspace root không tồn tại | Reject request | Error `OUT_OF_WORKSPACE`, không spawn |
+| Budget exceeded | Compactor force GCF + prune | Trả `compacted: true, truncated: true` |
 
-Điểm mấu chốt: **operation thì giống, backend thì khác**. Seam với model vẫn có thể giữ 4–6 operation cố định; chỉ có phần thực thi phía sau seam là thay đổi.
+### B.10. GCF — Grouped Compact Format (định nghĩa chính thức)
+- **Mục đích**: thay JSON đầy đủ khi `token_count > budget`.
+- **Định dạng**: 1 dòng = 1 mục; separator `|`; key:value; nhóm bằng `name(n):`.
+- **Rule cắt tỉa**: (1) bỏ `is_declaration` của references nếu không phải call site; (2) bỏ reference trong test nếu `include_tests=false`; (3) bỏ dead symbol (in-degree = 0) khỏi caller list; (4) hover cắt ở câu đầu nếu quá `hover_max_tokens`.
+- **Không nén** nếu tiết kiệm < 500 tokens (ngưỡng, xem nguyên tắc "tối ưu có ngưỡng").
 
 ---
 
-## 3. Kiến trúc mới: Go + TypeScript + Document Intelligence
+## PHẦN C — DATA MODEL
+
+### C.1. Symbol Index (SQLite)
+
+```sql
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE files (
+  id INTEGER PRIMARY KEY,
+  path TEXT UNIQUE NOT NULL,
+  content_hash TEXT NOT NULL,      -- sha256, cache key
+  mtime INTEGER NOT NULL,
+  size INTEGER NOT NULL,
+  language TEXT,
+  indexed_at INTEGER NOT NULL
+);
+
+CREATE TABLE symbols (
+  id INTEGER PRIMARY KEY,
+  file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  qualified_name TEXT,
+  kind TEXT NOT NULL,              -- fn, class, method, iface, var, ...
+  signature TEXT,
+  start_line INTEGER, end_line INTEGER,
+  is_test INTEGER DEFAULT 0,
+  summary TEXT                      -- LLM-generated, optional, ≤ 30 tokens
+);
+CREATE INDEX idx_symbols_name ON symbols(name);
+CREATE INDEX idx_symbols_file ON symbols(file_id);
+
+CREATE TABLE edges (
+  src_symbol_id INTEGER NOT NULL REFERENCES symbols(id),
+  dst_symbol_id INTEGER NOT NULL REFERENCES symbols(id),
+  kind TEXT NOT NULL,              -- call, ref, impl, extends, imports
+  file_id INTEGER NOT NULL,
+  line INTEGER,
+  PRIMARY KEY (src_symbol_id, dst_symbol_id, kind, line)
+);
+CREATE INDEX idx_edges_dst ON edges(dst_symbol_id, kind);
+CREATE INDEX idx_edges_src ON edges(src_symbol_id, kind);
+
+CREATE TABLE symbol_fts USING fts5(name, qualified_name, signature, summary);
+```
+
+**Incremental update**: file watcher → hash đổi → xoá edges có `file_id`, re-parse, re-insert. Không rebuild toàn bộ.
+
+### C.2. Document Index (biến thể Document Intelligence)
+
+```sql
+CREATE TABLE documents (
+  id INTEGER PRIMARY KEY,
+  path TEXT UNIQUE, content_hash TEXT, format TEXT,  -- pdf|docx|md|html
+  title TEXT, author TEXT, created_at INTEGER, language TEXT
+);
+
+CREATE TABLE sections (
+  id INTEGER PRIMARY KEY, doc_id INTEGER REFERENCES documents(id),
+  parent_id INTEGER,                -- heading tree
+  ordinal INTEGER, heading TEXT, level INTEGER,
+  start_byte INTEGER, end_byte INTEGER
+);
+
+CREATE TABLE chunks (
+  id INTEGER PRIMARY KEY, section_id INTEGER REFERENCES sections(id),
+  text TEXT, token_count INTEGER, content_hash TEXT
+);
+
+CREATE TABLE claims (          -- cho knowledge compilation
+  id INTEGER PRIMARY KEY,
+  text TEXT NOT NULL,            -- claim statement (LLM extracted)
+  confidence REAL,               -- 0..1
+  section_id INTEGER REFERENCES sections(id),
+  normalized_hash TEXT UNIQUE    -- dedup
+);
+
+CREATE TABLE claim_evidence (  -- leaf của navigation tree
+  claim_id INTEGER REFERENCES claims(id),
+  chunk_id INTEGER REFERENCES chunks(id),
+  excerpt_start INTEGER, excerpt_end INTEGER,
+  PRIMARY KEY (claim_id, chunk_id)
+);
+
+CREATE TABLE doc_edges (
+  src_doc_id INTEGER, dst_doc_id INTEGER,
+  kind TEXT,                     -- cites, references, governs, supersedes
+  evidence_chunk_id INTEGER,
+  weight REAL
+);
+```
+
+**Navigation tree** = `sections` tree + leaf claims; truy vấn agent nhận tree summary, rồi mở xuống `claim_evidence` khi cần.
+
+---
+
+## PHẦN D — CẤU TRÚC DỰ ÁN HOÀN CHỈNH
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│  KHỐI 1 · AGENT & EDITOR (TypeScript)                        │
-│  MCP client · agent runtime · VSCode extension               │
-└─────────────────────────┬───────────────────────────────────┘
-                          │ MCP stdio | WebSocket
-┌─────────────────────────▼───────────────────────────────────┐
-│  KHỐI 2 · DOCUMENT INTELLIGENCE BACKEND (Go)                 │
-│  ┌───────────────────────────────────────────────────────┐   │
-│  │  Seam + Orchestrator + Compactor (tự xây)             │   │
-│  │  - 4–6 operation đọc cố định                          │   │
-│  │  - Context pack, impact analysis, provenance trace    │   │
-│  │  - Token budget, cache theo content hash              │   │
-│  └───────────────────────┬───────────────────────────────┘   │
-│  ┌───────────────────────▼───────────────────────────────┐   │
-│  │  Document Intelligence Engine (thư viện / tự xây)     │   │
-│  │  - Ingestion: parse đa định dạng → metadata → chunk   │   │
-│  │  - Index: SQLite FTS5 + vector + graph edges          │   │
-│  │  - Knowledge compilation: navigation tree, ontology   │   │
-│  └───────────────────────┬───────────────────────────────┘   │
-└─────────────────────────┬───────────────────────────────────┘
-                          │ file system / DB
-┌─────────────────────────▼───────────────────────────────────┐
-│  KHỐI 3 · NGUỒN TÀI LIỆU (PDF, DOCX, MD, HTML, …)           │
-└─────────────────────────────────────────────────────────────┘
+agent-harness/
+├── AGENTS.md                          # ★ Onboarding cho agent khác (xem Phần E)
+├── README.md
+├── LICENSE
+├── Makefile                           # build, test, bench, lint
+├── .github/workflows/
+│   ├── ci.yml                         # build + unit + integration
+│   └── benchmark.yml                  # chạy bench trên PR, so trước/sau
+├── docs/
+│   ├── architecture.md                # từ tài liệu gốc (bản đã tinh chỉnh)
+│   ├── seam-contract.md               # Phần B ở trên
+│   ├── data-model.md                  # Phần C ở trên
+│   ├── fallback-matrix.md             # B.9
+│   ├── observability.md               # metrics, log, trace
+│   ├── benchmark-protocol.md          # xem Phần F
+│   ├── security.md                    # workspace scope, secrets
+│   ├── adr/                           # Architecture Decision Records
+│   │   ├── 0001-go-as-core.md
+│   │   ├── 0002-agent-lsp-as-library.md
+│   │   ├── 0003-seam-4-operations.md
+│   │   └── 0004-gcf-compaction.md
+│   └── workflows/
+│       ├── impact-preview-apply-verify.md
+│       └── document-qa-flow.md
+│
+├── go/                                # Khối Go backend
+│   ├── go.mod                         # pin agent-lsp version
+│   ├── go.sum
+│   ├── cmd/
+│   │   ├── harness-mcp/               # MCP server entry (stdio)
+│   │   │   └── main.go
+│   │   ├── harness-editor-relay/      # WebSocket relay cho editor
+│   │   │   └── main.go
+│   │   └── harness-bench/             # CLI chạy benchmark
+│   │       └── main.go
+│   ├── internal/
+│   │   ├── config/                    # load harness.yaml, validate
+│   │   ├── seam/                      # 4+1 operation, JSON schemas
+│   │   ├── orchestrator/              # gộp query, cache, budget
+│   │   ├── compactor/                 # GCF, pruning, budget
+│   │   ├── bundle/                    # context_bundle builder
+│   │   ├── blastradius/               # graph traversal
+│   │   ├── index/                     # SQLite symbol index
+│   │   │   ├── schema.sql
+│   │   │   ├── migrate.go
+│   │   │   └── queries.go
+│   │   ├── lspadapter/                # ★ wrapper mỏng quanh agent-lsp
+│   │   │   ├── adapter.go             # interface
+│   │   │   └── agentlsp.go            # implementation dùng agent-lsp/pkg/lsp
+│   │   ├── fallback/                  # tree-sitter fallback
+│   │   ├── tools/                     # MCP tool defs (go-sdk)
+│   │   ├── observability/             # metrics, logger, tracer
+│   │   ├── watcher/                   # fsnotify file watcher
+│   │   └── workspace/                 # workspace root, path guards
+│   ├── testdata/                      # fixture repos cho integration test
+│   └── internal/**/*_test.go
+│
+├── go-doc/                            # Biến thể Document Intelligence (cùng patterns)
+│   ├── go.mod
+│   ├── cmd/harness-doc-mcp/main.go
+│   ├── internal/
+│   │   ├── ingest/                    # pdf/docx/md/html → sections → chunks
+│   │   ├── compile/                   # LLM enrichment → claims, navigation tree
+│   │   ├── index/                     # SQLite (C.2)
+│   │   ├── seam/                      # locate/retrieve/impact/provenance
+│   │   ├── gate/                      # decision gate (deep-read hay không)
+│   │   └── ...
+│   └── ...
+│
+├── ts/                                # Khối TypeScript
+│   ├── package.json
+│   ├── tsconfig.json
+│   ├── agent/                         # agent runtime
+│   │   ├── src/index.ts
+│   │   ├── src/workflows/
+│   │   │   ├── impact-preview-apply-verify.ts
+│   │   │   └── document-qa.ts
+│   │   └── src/prompts/               # system prompt + tool guidance
+│   ├── mcp-client/                    # wrapper @modelcontextprotocol/sdk
+│   │   └── src/client.ts
+│   ├── vscode-ext/                    # editor bridge
+│   │   ├── src/extension.ts
+│   │   └── src/contextSync.ts         # gửi cursor/selection/diagnostics qua WS
+│   └── bench/                         # harness so sánh trước/sau
+│       └── src/run.ts
+│
+├── benchmarks/
+│   ├── tasks/                         # 20 task mẫu (code + doc)
+│   │   ├── code-fix-token-auth/
+│   │   ├── code-refactor-rename/
+│   │   └── doc-policy-impact/
+│   ├── baselines/                     # grep/read baseline scripts
+│   └── results/                       # JSON output, versioned
+│
+├── scripts/
+│   ├── bootstrap.sh                   # install go/ts deps, run migrate
+│   ├── dev.sh                         # chạy MCP + agent ở local
+│   └── seed-fixtures.sh
+│
+└── configs/
+    ├── harness.code.yaml              # config mặc định cho code
+    └── harness.doc.yaml               # config mặc định cho document
 ```
 
-**Go vẫn đảm nhận lõi** vì lý do cũ: ingestion pipeline chạy thường trực, index SQLite, graph traversal, MCP server — tất cả đều là tải I/O và CPU mà Go xử lý tốt. **TypeScript vẫn là client mỏng**: agent, MCP client, VSCode extension.
-
-**Thứ thay đổi duy nhất** là lớp giữa: thay vì `agent-lsp/pkg/lsp` gọi language server, ta có **Document Intelligence Engine** (tự xây hoặc dùng thư viện Go có sẵn) đọc nguồn tài liệu, index và trả lời truy vấn.
+**Ghi chú:** `go/` và `go-doc/` tách module để có thể ship độc lập, nhưng **dùng chung** `internal/lspadapter`, `internal/compactor`, `internal/seam` — nên cân nhắc tách `go-shared/` hoặc dùng Go workspace (`go.work`). Chọn **Go workspace** để tránh publish module nội bộ.
 
 ---
 
-## 4. Các dự án Go tham khảo (rất sát mô hình này)
+## PHẦN E — `AGENTS.md` (đặt ở root — hướng dẫn cho agent khác)
 
-### 4.1. `docgraph` — Go, gần như là “agent-lsp phiên bản tài liệu”
+```markdown
+# AGENTS.md — Hướng dẫn cho coding agent
 
-`docgraph` là một **Go binary đơn lẻ, không runtime dependency**, index `.md`, `.docx`, `.html`, `.pdf` và phơi bày qua MCP. Kiến trúc của nó:
+## Bối cảnh
+Repo này xây một "LSP-Augmented Agent Harness": AI agent thao tác codebase
+với độ chính xác language server, tối ưu token và số tool call.
 
-- **Index**: SQLite với FTS5; node là document/section/heading, edge là hyperlink, wikilink, frontmatter `related_to`.
-- **Graph traversal**: `operation=incoming`, `outgoing`, `impact` (blast radius, depth cấu hình được), `trace` (shortest path giữa hai tài liệu).
-- **Domain packs**: governance (status, owner, review_due, sensitivity), research_provenance (claim_id, evidence, confidence), entity (entity_type, canonical_name).
-- **Hiệu năng**: index 70–700 file trong 2–6 giây; ~950 node và ~670 edge mỗi 100 file được index.
-- **Incremental sync** dựa trên hash, không rebuild toàn bộ.
+Kiến trúc tổng quát: TS agent → Go backend (MCP stdio) → LSP servers.
+Biến thể Document: TS agent → Go-doc backend → nguồn tài liệu.
 
-Đây chính là thứ gần nhất với `agent-lsp` trong thế giới tài liệu: **cùng ngôn ngữ Go, cùng mô hình MCP server, cùng binary tĩnh**. Nếu bạn muốn đi nhanh, có thể dùng `docgraph` làm thư viện hoặc MCP server độc lập, y như cách bạn cân nhắc `agent-lsp` cho code.
+## Nguyên tắc bất di bất dịch (ĐỌC TRƯỚC KHI SỬA)
+1. Seam với model chỉ có 4 operation đọc cố định + context_bundle + safe_apply_edit.
+   KHÔNG thêm operation trực tiếp, KHÔNG mở escape sang JSON-RPC tuỳ ý.
+2. Mọi thay đổi schema phải cập nhật docs/seam-contract.md + bump seam_version.
+3. Tầng nào làm việc nấy: giao thức không biết token, compactor không biết LSP,
+   index không gọi LLM. Vi phạm là anti-pattern — từ chối.
+4. Cache key = workspace_root + content_hash, KHÔNG dùng path/mtime alone.
+5. Không import agent-lsp/pkg/lsp trực tiếp khắp codebase. Luôn qua
+   internal/lspadapter (interface riêng). Nếu cần method mới, thêm vào interface.
+6. Khi language server không sẵn sàng → fallback tree-sitter, không throw chặn.
+   Xem docs/fallback-matrix.md — mọi lỗi phải có hành vi mô tả ở đó.
+7. Mỗi thay đổi tối ưu token phải đi kèm benchmark trước/sau trong
+   benchmarks/results/. Không có số liệu = không merge.
+8. Process warm: LSP server giữ ấm giữa các session; không spawn/teardown
+   trong hot path.
 
-### 4.2. `IWE` — knowledge graph từ Markdown, 14 MCP tool
+## Cấu trúc code
+- `go/internal/seam`: 4 operation. Nếu phải sửa, cập nhật seam-contract.md.
+- `go/internal/orchestrator`: gộp query, chọn tầng (index/LSP/semantic), cache.
+- `go/internal/compactor`: GCF, pruning. Test: `compactor_test.go` là spec.
+- `go/internal/lspadapter`: interface duy nhất nói chuyện với agent-lsp.
+- `go/internal/index`: SQLite schema ở schema.sql. Migration ở migrate.go.
+- `ts/agent`: prompt + workflow. Không đặt logic nghiệp vụ Go ở đây.
+- `ts/vscode-ext`: chỉ gửi context, không làm code intelligence.
 
-IWE biến thư mục Markdown thành knowledge graph, phơi bày **14 tool MCP** (`iwe_find`, `iwe_retrieve`, `iwe_create`, `iwe_extract`, `iwe_normalize`…). Đáng chú ý:
+## Lệnh thường dùng
+- `make build` — build cả go + ts
+- `make test` — unit + integration
+- `make bench` — benchmark 20 task, so sánh với benchmarks/results/latest.json
+- `make lint` — go vet + staticcheck + tsc --noEmit
+- `make dev` — chạy MCP server + agent local
 
-- **Query language kiểu MongoDB** trên frontmatter và graph edge (`$includes`, `$includedBy`, `$references`, `$referencedBy`).
-- **Hai ranker hợp nhất**: fuzzy trên title/key + BM25 trên title/body, kết hợp Reciprocal Rank Fusion.
-- **Incremental index per edit**, graph trong bộ nhớ luôn đồng bộ với editor.
-- **Dry-run** cho các thao tác ghi (delete, query, rename, extract, inline) — đúng tinh thần speculative editing của `agent-lsp/pkg/session`.
+## Definition of Done cho một thay đổi
+- [ ] Code build (`make build`)
+- [ ] Unit test pass (`make test`)
+- [ ] Nếu chạm seam → cập nhật seam-contract.md + bump version
+- [ ] Nếu chạm compactor/index → chạy `make bench`, ghi results/, cải thiện ≥ 0%
+      (không regression > 5% token hoặc latency)
+- [ ] Cập nhật ADR nếu có quyết định kiến trúc mới
+- [ ] Không thêm dependency ngoài đã có trong go.mod/package.json nếu chưa
+      hỏi maintainer
 
-IWE mạnh về Markdown và knowledge graph; yếu hơn `docgraph` ở định dạng nhị phân (PDF, DOCX). Nếu kho của bạn chủ yếu Markdown/Obsidian-style, IWE là tham khảo rất sát.
+## Khi bắt đầu task mới
+1. Đọc docs/architecture.md (10 phút) — hiểu 6 tầng.
+2. Đọc docs/seam-contract.md — biết chính xác operation nào tồn tại.
+3. Đọc docs/fallback-matrix.md — biết cách xử lý lỗi.
+4. Chạy `make test` để xác nhận baseline xanh.
+5. Task phức tạp → mở draft ADR trước khi code.
 
-### 4.3. `StashBase` — local RAG layer, MCP server
-
-StashBase giữ nguồn sự thật ở file local, xử lý định dạng khó đọc, index, rồi phơi bày qua MCP. Kiến trúc: **browse → make readable → index → retrieve in agent**; agent-written files quay lại vòng lặp đó thành context cho lần sau. Điểm đáng học: **MCP là giao diện chính**, không phải filesystem — agent không cần quyền đọc file trực tiếp, chỉ cần gọi tool.
-
----
-
-## 5. Tối ưu token cho tài liệu: khác code ở đâu?
-
-Với code, tiết kiệm token đến từ **precision** (chỉ đọc đúng symbol). Với tài liệu, tiết kiệm token đến từ **compilation + decision gate** — hai cơ chế khác hẳn.
-
-### 5.1. Knowledge compilation giảm token bằng cây điều hướng claim–evidence
-
-Nghiên cứu “Context as Infrastructure” đo được: một **navigation tree với lá là cặp claim–evidence** cắt token truy vấn **91% khi evidence đủ**, và chỉ **thêm 1,9% khi evidence không đủ** — trung bình giảm **38%**. Điểm hòa vốn là tỉ lệ evidence đủ chỉ **2%**, trong khi tỉ lệ đo được gần **43%**. Nghĩa là: nếu bạn xây được cây điều hướng tốt, lợi ích gần như chắc chắn dương trên mọi truy vấn.
-
-Cơ chế hoạt động: agent không nhận cả tài liệu, mà nhận **cây tóm tắt**; khi cần bằng chứng, nó đi xuống lá claim–evidence và chỉ nhận đúng đoạn trích. Đây là tương đương của “chỉ đọc thân hàm khi cần” trong thế giới code.
-
-### 5.2. Decision gate giảm latency
-
-Một **decision gate** quyết định có cần đọc sâu hay không cắt latency từ **140 giây xuống 30 giây**. Khi không có evidence, gate từ chối deep read và giảm token khoảng **30%**. Đây là thứ tương đương với “dead-code pruning” trong mô hình code: **cắt những nhánh truy vấn không thay đổi câu trả lời**.
-
-### 5.3. Bài học cho compactor của bạn
-
-Compactor cho tài liệu không nên chỉ nén JSON thành dòng — nó nên:
-- Trả về **cây điều hướng** thay vì danh sách chunk phẳng.
-- Gắn **claim–evidence pair** cho mỗi kết quả.
-- Có **gate** quyết định deep-read hay dừng.
-- Cache theo **content hash của tài liệu nguồn**, không theo path.
-
----
-
-## 6. Mô hình hoàn chỉnh: Go + TypeScript + Document Intelligence
-
-| Khía cạnh | Code (agent-lsp) | Tài liệu (Document Intelligence) |
-|---|---|---|
-| **Lõi** | Go binary tĩnh | Go binary tĩnh |
-| **Client** | TypeScript agent + VSCode | TypeScript agent + VSCode |
-| **Backend engine** | `agent-lsp/pkg/lsp` → language server | `docgraph` / IWE / StashBase-style engine |
-| **Operation đọc** | definition, references, implementation, hover | locate, retrieve, impact, provenance, metadata |
-| **Graph** | call graph, reference graph | citation graph, governance graph, claim–evidence graph |
-| **Token optimization** | GCF compaction, cache, dead-code pruning | navigation tree, decision gate, claim–evidence leaves |
-| **Speculative** | `pkg/session` preview-before-apply | dry-run cho delete/rename/extract/inline |
-| **Transport** | MCP stdio (agent), WebSocket (editor) | MCP stdio (agent), WebSocket (editor) |
-| **Thư viện tham khảo** | `agent-lsp` (MIT, v0.30.x) | `docgraph` (Go, MCP), IWE, StashBase |
-
-**Cách triển khai thực dụng nhất:**
-
-1. **Bắt đầu bằng `docgraph` như MCP server độc lập** (tương đương Dạng B của agent-lsp). Nó đã có ingestion, SQLite FTS5, graph traversal, impact analysis, MCP tools, binary Go duy nhất. Bạn viết TypeScript agent kết nối qua MCP stdio và đo baseline token/latency.
-2. **Khi cần kiểm soát schema và tối ưu sâu**, chuyển sang **Dạng A**: dựng Go backend riêng, dùng `docgraph` làm thư viện hoặc tham khảo kiến trúc, tự xây seam 4–6 operation, compactor với navigation tree và decision gate.
-3. **Nếu kho chủ yếu Markdown**, IWE là tham khảo sát hơn về query language và incremental graph. **Nếu kho hỗn hợp PDF/DOCX/HTML**, `docgraph` phù hợp hơn vì ingestion đa định dạng và metadata extraction.
+## Không được làm
+- KHÔNG cho agent gọi JSON-RPC trực tiếp tới language server.
+- KHÔNG trả JSON đầy đủ khi token_count > budget — phải GCF.
+- KHÔNG cache theo path không có hash.
+- KHÔNG tự viết LSP client — đã có agent-lsp.
+- KHÔNG thêm tool mới vào MCP mà không có mục trong seam-contract.md.
+- KHÔNG commit secrets, không hardcode workspace_root.
+```
 
 ---
 
-## 7. Tóm tắt
+## PHẦN F — HƯỚNG DẪN TRIỂN KHAI THEO PHASE (để agent khác làm theo)
 
-LSP không dùng được cho tài liệu vì nó dựa trên AST và symbol table — thứ tài liệu không có. Nhưng **vai trò của nó vẫn cần được thay thế**: một lớp knowledge compilation biến tài liệu thô thành cấu trúc agent tiêu thụ được. Mô hình Go + TypeScript vẫn đúng; lớp giữa đổi từ `agent-lsp` sang **Document Intelligence Engine** (tham khảo `docgraph`, IWE, StashBase). Tối ưu token đổi từ “chỉ đọc đúng symbol” sang “**cây điều hướng claim–evidence + decision gate**” — với bằng chứng đo được là giảm trung bình 38% token và cắt latency từ 140 giây xuống 30 giây. Cách đi nhanh nhất là dùng `docgraph` làm MCP server độc lập trước, rồi chuyển dần sang backend Go riêng khi cần kiểm soát schema và compactor.
+### Phase 0 — PoC với Dạng B (dự kiến 1–2 tuần)
+
+**Mục tiêu**: hiểu workflow thực tế của agent trước khi xây lõi.
+
+**Tasks**
+- [ ] Cài `agent-lsp` binary, chạy như MCP server: `agent-lsp --mcp`.
+- [ ] Viết `ts/agent/src/index.ts`: kết nối MCP stdio, đăng ký 5–6 tool mẫu (definition, references, context_bundle, safe_apply_edit).
+- [ ] Tạo 10 task fixture trong `benchmarks/tasks/code-*`.
+- [ ] Viết `benchmarks/baselines/grep-read.ts`: baseline thuần grep + read.
+- [ ] Chạy `ts/bench` trên 10 task, log JSON: `{task_id, tokens_in, tokens_out, tool_calls, wall_ms, lsp_selected, cache_hits}`.
+- [ ] Ghi `benchmarks/results/phase0.json`.
+
+**Gate để sang Phase 1**
+- Đã có ≥ 10 task chạy xong end-to-end.
+- Biết rõ agent dùng tool nào thường xuyên, tool nào bỏ qua.
+- Có baseline token/latency đo được.
+
+### Phase 1 — Dạng A: Go backend riêng với `agent-lsp/pkg/lsp`
+
+**Tasks**
+- [ ] `go/internal/lspadapter`: interface `LspClient`, impl gọi `agent-lsp/pkg/lsp`. Unit test mock interface.
+- [ ] `go/internal/config`: load `harness.code.yaml` (xem schema bên dưới).
+- [ ] `go/internal/workspace`: guard path, chặn out-of-workspace.
+- [ ] `go/internal/seam`: 4 operation đầu tiên (definition/references/impl/hover), JSON schema đúng Phần B.
+- [ ] `go/internal/tools`: MCP server dùng `go-sdk`, expose 4 tool, mô tả tool có **guidance dẫn dắt agent chọn LSP thay vì grep**.
+- [ ] `go/cmd/harness-mcp`: entry chạy stdio.
+- [ ] `ts/agent`: chuyển MCP client trỏ sang binary Go.
+- [ ] Chạy lại 10 task Phase 0, ghi `benchmarks/results/phase1.json`.
+
+**Gate để sang Phase 2**
+- Tất cả 4 operation trả lời đúng trong integration test (dùng `testdata/go-mini-repo`).
+- Không regression token > 5% so với Phase 0.
+- `lsp_selected_rate` ≥ 0.5 (agent thực sự chọn LSP thay vì grep).
+
+### Phase 2 — Compactor + Context Bundle
+
+**Tasks**
+- [ ] `go/internal/index`: SQLite schema C.1 + migrate + incremental update (watcher).
+- [ ] `go/internal/orchestrator`: gộp 4 operation + query index, trả combined.
+- [ ] `go/internal/bundle`: context_bundle builder (callers, callees, blast radius).
+- [ ] `go/internal/compactor`: GCF, pruning dead-code, budget enforcement.
+- [ ] `go/internal/fallback`: tree-sitter fallback cho 3 ngôn ngữ đầu (Go/TS/Python).
+- [ ] `go/internal/seam`: thêm operation 5 `context_bundle`, operation 7 `safe_apply_edit` (dùng `pkg/session`).
+- [ ] Benchmark: kỳ vọng token giảm ≥ 3× so với Phase 1, tool_calls giảm ≥ 2×.
+
+**Gate để sang Phase 3**
+- Token giảm ≥ 3× so với baseline grep/read trên 20 task.
+- `cache_hit_rate` ≥ 0.3 trong session nhiều file.
+- Fallback hoạt động: tắt LSP → vẫn trả lời qua tree-sitter.
+
+### Phase 3 — Speculative + Editor Bridge
+
+**Tasks**
+- [ ] `go/internal/seam`: `safe_apply_edit` trả `diagnostic_delta` đầy đủ.
+- [ ] `go/cmd/harness-editor-relay`: WebSocket relay, nhận context từ editor.
+- [ ] `ts/vscode-ext`: gửi cursor/selection/diagnostics mỗi lần đổi.
+- [ ] `ts/agent/src/workflows/impact-preview-apply-verify.ts`: workflow chuẩn.
+- [ ] Benchmark workflow mới, ghi `phase3.json`.
+
+### Phase 4 — Document Intelligence (biến thể)
+
+**Tasks**
+- [ ] Fork cấu trúc Go sang `go-doc/`, giữ patterns compactor/seam.
+- [ ] `go-doc/internal/ingest`: PDF (pdftotext), DOCX (mammoth-like), MD, HTML → sections → chunks.
+- [ ] `go-doc/internal/compile`: LLM enrich → claims + claim_evidence (navigation tree).
+- [ ] `go-doc/internal/seam`: `locate`, `retrieve`, `impact`, `provenance`, `metadata`, `context_pack`.
+- [ ] `go-doc/internal/gate`: decision gate — nếu claim không có evidence đủ → từ chối deep read, trả tree summary.
+- [ ] Benchmark trên 10 task document (policy impact, provenance trace, QA).
+- [ ] Kỳ vọng: token giảm ≥ 30% so với đọc toàn bộ; latency ≤ 40% (tương đương 140s → ≤ 56s).
+
+---
+
+## PHẦN G — CONFIG SCHEMA (`harness.code.yaml`)
+
+```yaml
+seam_version: "1.0"
+workspace:
+  root: "${HARNESS_WORKSPACE:-.}"
+  deny_globs: ["**/node_modules/**", "**/.git/**", "**/dist/**"]
+lsp:
+  servers:
+    go:     { cmd: ["gopls"],         init_timeout_ms: 30000 }
+    ts:     { cmd: ["typescript-language-server", "--stdio"], init_timeout_ms: 20000 }
+    python: { cmd: ["pyright-langserver", "--stdio"],         init_timeout_ms: 20000 }
+  warm_pool_size: 1
+  crash_restart_max: 3
+  request_timeout_ms: 5000
+index:
+  db_path: "${XDG_CACHE_HOME:-~/.cache}/harness/index.sqlite"
+  incremental: true
+  rebuild_on_schema_change: true
+compactor:
+  budget_tokens_default: 4000
+  budget_tokens_hard_cap: 16000
+  min_savings_to_compact: 500
+  prune_dead_symbols: true
+  exclude_tests_in_blast_radius: true
+cache:
+  enabled: true
+  key: "content_hash"        # KHÔNG đổi sang "path"
+  ttl_seconds: null          # null = sống cùng content_hash
+  max_entries: 50000
+observability:
+  metrics_addr: "127.0.0.1:9090"     # Prometheus /metrics
+  log_level: "info"
+  log_format: "json"
+  trace_sample_rate: 0.1
+fallback:
+  on_lsp_timeout: "tree-sitter"
+  on_index_miss: "on-demand-lsp"
+  on_crash: "restart-then-tree-sitter"
+security:
+  reject_out_of_workspace: true
+  redact_hover_secrets: true
+  max_hover_tokens: 120
+```
+
+---
+
+## PHẦN H — OBSERVABILITY SPEC
+
+### Metrics (Prometheus naming)
+- `harness_tokens_in_total{op, workspace}`
+- `harness_tokens_out_total{op, workspace, compacted}`
+- `harness_tool_calls_total{tool, lsp_selected}`
+- `harness_wall_ms_bucket{workflow}`
+- `harness_cache_hits_total{tier}` / `harness_cache_misses_total{tier}` (tier = lsp|index|hover)
+- `harness_fallback_total{reason}` (reason = lsp_timeout|crash|index_miss|unindexed_file)
+- `harness_lsp_server_state{language}` (1=healthy, 0=down)
+
+### Log format (JSON)
+```json
+{ "ts": "…", "level": "info", "op": "lsp_references", "workspace_hash": "ab12",
+  "symbol": "verifyToken", "result_count": 7, "cache": "hit",
+  "token_count": 87, "compacted": false, "fallback": null, "duration_ms": 12 }
+```
+
+### Benchmark protocol (cho `docs/benchmark-protocol.md`)
+1. Task set cố định: 20 task trong `benchmarks/tasks/` (10 code + 10 doc).
+2. Mỗi task chạy 3 lần, lấy median.
+3. Baseline: `benchmarks/baselines/grep-read.ts` — thuần `grep -rn` + đọc file.
+4. So sánh: token_in, token_out, tool_calls, wall_ms.
+5. Output JSON có schema cố định → vào `benchmarks/results/<phase>.json`.
+6. Regression gate: từ chối merge nếu (a) token tăng > 5%, hoặc (b) tool_calls tăng > 5%, hoặc (c) wall_ms tăng > 10%, trừ khi có lý do ghi trong ADR.
+
+---
+
+## PHẦN I — CHECKLIST CHO AGENT KHÁC KHI ĐƯỢC GIAO BUILD
+
+Khi một agent khác nhận task "xây app", nó cần làm đúng thứ tự này:
+
+1. **Đọc** `AGENTS.md` (root) → hiểu 8 nguyên tắc bất di bất dịch.
+2. **Đọc** `docs/architecture.md` → hiểu 6 tầng.
+3. **Đọc** `docs/seam-contract.md` → biết chính xác 4 operation + 3 composite.
+4. **Đọc** `docs/fallback-matrix.md` → biết hành vi mọi loại lỗi.
+5. **Chạy** `make bootstrap && make test` → xác nhận baseline xanh.
+6. **Xác định phase** từ tài liệu này (Phần F) → chỉ làm task trong phase hiện tại, không vượt phase.
+7. **Trước khi thêm bất cứ gì vào `internal/seam`**: viết ADR draft, cập nhật `seam-contract.md`, bump `seam_version`.
+8. **Sau mỗi task**: chạy `make bench`, ghi vào `benchmarks/results/<phase>.json`, so với `latest.json`.
+9. **Trước khi báo done**: chạy `make lint && make test`, đảm bảo Definition of Done trong AGENTS.md được tick đủ.
+10. **Không được**: viết LSP client mới, import agent-lsp ngoài `internal/lspadapter`, thêm dependency chưa được duyệt, thay đổi cache key từ content_hash sang path.
+
+---
+
+## PHẦN J — CÁC QUYẾT ĐỊNH KIẾN TRÚC CẦN GHI ADR
+
+Những quyết định đã có trong tài liệu gốc nhưng chưa có ADR — agent khác nên tạo ngay khi bắt đầu:
+
+- `0001-go-as-core.md`: Vì sao Go cho backend (binary tĩnh, concurrency, cold-start).
+- `0002-agent-lsp-as-library.md`: Vì sao Dạng A (thư viện) thay vì Dạng B sau Phase 0.
+- `0003-seam-4-operations.md`: Vì sao khoá schema ở 4 read op + composite.
+- `0004-gcf-compaction.md`: Định nghĩa GCF, ngưỡng 500 token, rule pruning.
+- `0005-cache-content-hash.md`: Cache key theo content_hash, không path.
+- `0006-wrapper-lspadapter.md`: Vì sao bắt buộc interface trung gian.
+- `0007-document-intelligence-parallel.md`: Vì sao biến thể document là module riêng, không nhét chung vào seam code.
+
+---
+
+## TÓM TẮT ĐỂ GIAO CHO AGENT KHÁC
+
+> Bạn được giao xây "LSP-Augmented Agent Harness". **Đọc AGENTS.md trước** — nó tóm tắt 8 ràng buộc bất di bất dịch. Làm theo Phần F của tài liệu này: bắt đầu Phase 0 bằng PoC với `agent-lsp` chạy như MCP server, đo baseline 10 task, **chỉ chuyển phase khi qua gate criteria**. Mọi thứ chạm seam/index/compactor phải cập nhật tài liệu trong `docs/` và có benchmark trong `benchmarks/results/`. Không viết lại LSP client — dùng `agent-lsp/pkg/lsp` qua `internal/lspadapter`. Không phá contract 4 operation. Nếu muốn thêm operation: ADR + bump seam_version + cập nhật seam-contract.md trước khi code.
+
+---
+
+Bạn muốn mình đi sâu vào phần nào tiếp theo: (1) viết đầy đủ `internal/lspadapter` + unit test khung, (2) viết prompt system cho agent trong `ts/agent/src/prompts/`, hay (3) viết benchmark harness `benchmarks/baselines/grep-read.ts` + schema results?
