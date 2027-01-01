@@ -413,4 +413,151 @@ Mô hình Go + TypeScript + agent-lsp giải quyết đúng bài toán đã đ�
 - **agent-lsp** cung cấp hạ tầng LSP đã được kiểm chứng — LSP client, speculative engine, SQLite cache, daemon broker — để Go không phải viết lại từ đầu và không mắc phải những bug concurrency mà bất kỳ ai viết LSP client cũng gặp.
 - **Seam, compactor, context bundle, workflow** vẫn do bạn tự xây — vì đó là nơi tạo ra giá trị khác biệt và là hợp đồng với model.
 
-Kết quả là một hệ thống **vừa nhanh vừa kiểm soát được**, triển khai gọn trên Linux, mở rộng đa ngôn ngữ bằng cách đăng ký provider, và mỗi cải tiến đều có số liệu chứng minh giá trị token và thời gian.
+Kết quả là một hệ thống **vừa nhanh vừa kiểm soát được**, triển khai gọn trên Linux, mở rộng đa ngôn ngữ bằng cách đăng ký provider, và mỗi cải tiến đều có số liệou chứng minh giá trị token và thời gian.
+
+LSP không còn phù hợp trực tiếp khi dự án là kho dữ liệu hoặc tài liệu — nhưng **vai trò của LSP vẫn cần được thay thế**, chỉ là bằng một lớp khác: **Document Intelligence / Knowledge Compilation**. Mô hình Go + TypeScript vẫn giữ nguyên; thứ thay đổi là lớp “code intelligence backend” được đổi thành “document intelligence backend”.
+
+---
+
+## 1. Vì sao LSP không dùng được cho tài liệu, và cái gì thay thế nó
+
+LSP được thiết kế cho **ngôn ngữ có cú pháp hình thức**: định nghĩa, tham chiếu, implementation, hover — tất cả đều dựa trên AST và symbol table. Tài liệu (PDF, DOCX, Markdown, HTML) không có AST theo nghĩa đó, không có “định nghĩa” hay “tham chiếu” theo nghĩa lập trình.
+
+Nhưng **nhu cầu của agent thì vẫn giống hệt**: định vị thông tin liên quan, truy vết ngữ cảnh, hiểu cấu trúc, trả lời “cái này liên quan đến cái gì” mà không phải đọc toàn bộ kho. Điều này được giải quyết bằng **Knowledge Compilation** — một lớp “supply” biến tài liệu thô thành cấu trúc mà agent tiêu thụ được. Nghiên cứu “Context as Infrastructure” mô tả chính xác khoảng trống này: một harness chỉ với BM25/grep đã trả lời đúng 85% BrowseComp-Plus và 91% multi-hop FRAMES, nhưng **lãng phí context** vì lặp truy vấn, đọc lại tài liệu, nhồi đoạn không dùng. Lớp còn thiếu là **knowledge compilation**: ingestion pipeline dùng LLM để làm giàu tài liệu bằng những thứ không chunk nào chứa một mình — cây điều hướng với lá claim–evidence, entity graph, timeline, ontology, wiki, memory.
+
+Nói ngắn: **LSP trả lời “symbol này định nghĩa ở đâu”**; **knowledge compilation trả lời “claim này được chứng minh bởi đoạn nào, trong tài liệu nào, liên quan đến tài liệu nào khác”**.
+
+---
+
+## 2. Bảng ánh xạ: LSP operation ↔ Document Intelligence operation
+
+| LSP (code) | Tương đương cho tài liệu | Cơ chế |
+|---|---|---|
+| `textDocument/definition` | **Định vị section/chunk nguồn** | Heading tree + chunk index, trả `doc_id:section:lines` |
+| `textDocument/references` | **Cross-reference / citation** | Wikilink, hyperlink, frontmatter `related_to`, trích dẫn |
+| `textDocument/implementation` | **Tài liệu triển khai / áp dụng** | Edge “policy → SOP → procedure”, “claim → evidence” |
+| `textDocument/hover` | **Metadata + tóm tắt chunk** | Title, author, date, tags, abstract, tóm tắt do LLM sinh |
+| `workspace/symbol` | **Tìm theo heading / entity / tag** | FTS + vector + graph traversal |
+| **Blast radius** (call graph) | **Impact analysis** | “Nếu sửa policy này, tài liệu nào bị ảnh hưởng” — graph edge `references`/`governs` |
+| **Call hierarchy** | **Citation / provenance chain** | Truy vết claim → evidence → nguồn gốc |
+| **Dead code pruning** | **Dead document / drift detection** | Tài liệu không có incoming edge, hoặc lệch status/review_due |
+
+Điểm mấu chốt: **operation thì giống, backend thì khác**. Seam với model vẫn có thể giữ 4–6 operation cố định; chỉ có phần thực thi phía sau seam là thay đổi.
+
+---
+
+## 3. Kiến trúc mới: Go + TypeScript + Document Intelligence
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  KHỐI 1 · AGENT & EDITOR (TypeScript)                        │
+│  MCP client · agent runtime · VSCode extension               │
+└─────────────────────────┬───────────────────────────────────┘
+                          │ MCP stdio | WebSocket
+┌─────────────────────────▼───────────────────────────────────┐
+│  KHỐI 2 · DOCUMENT INTELLIGENCE BACKEND (Go)                 │
+│  ┌───────────────────────────────────────────────────────┐   │
+│  │  Seam + Orchestrator + Compactor (tự xây)             │   │
+│  │  - 4–6 operation đọc cố định                          │   │
+│  │  - Context pack, impact analysis, provenance trace    │   │
+│  │  - Token budget, cache theo content hash              │   │
+│  └───────────────────────┬───────────────────────────────┘   │
+│  ┌───────────────────────▼───────────────────────────────┐   │
+│  │  Document Intelligence Engine (thư viện / tự xây)     │   │
+│  │  - Ingestion: parse đa định dạng → metadata → chunk   │   │
+│  │  - Index: SQLite FTS5 + vector + graph edges          │   │
+│  │  - Knowledge compilation: navigation tree, ontology   │   │
+│  └───────────────────────┬───────────────────────────────┘   │
+└─────────────────────────┬───────────────────────────────────┘
+                          │ file system / DB
+┌─────────────────────────▼───────────────────────────────────┐
+│  KHỐI 3 · NGUỒN TÀI LIỆU (PDF, DOCX, MD, HTML, …)           │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**Go vẫn đảm nhận lõi** vì lý do cũ: ingestion pipeline chạy thường trực, index SQLite, graph traversal, MCP server — tất cả đều là tải I/O và CPU mà Go xử lý tốt. **TypeScript vẫn là client mỏng**: agent, MCP client, VSCode extension.
+
+**Thứ thay đổi duy nhất** là lớp giữa: thay vì `agent-lsp/pkg/lsp` gọi language server, ta có **Document Intelligence Engine** (tự xây hoặc dùng thư viện Go có sẵn) đọc nguồn tài liệu, index và trả lời truy vấn.
+
+---
+
+## 4. Các dự án Go tham khảo (rất sát mô hình này)
+
+### 4.1. `docgraph` — Go, gần như là “agent-lsp phiên bản tài liệu”
+
+`docgraph` là một **Go binary đơn lẻ, không runtime dependency**, index `.md`, `.docx`, `.html`, `.pdf` và phơi bày qua MCP. Kiến trúc của nó:
+
+- **Index**: SQLite với FTS5; node là document/section/heading, edge là hyperlink, wikilink, frontmatter `related_to`.
+- **Graph traversal**: `operation=incoming`, `outgoing`, `impact` (blast radius, depth cấu hình được), `trace` (shortest path giữa hai tài liệu).
+- **Domain packs**: governance (status, owner, review_due, sensitivity), research_provenance (claim_id, evidence, confidence), entity (entity_type, canonical_name).
+- **Hiệu năng**: index 70–700 file trong 2–6 giây; ~950 node và ~670 edge mỗi 100 file được index.
+- **Incremental sync** dựa trên hash, không rebuild toàn bộ.
+
+Đây chính là thứ gần nhất với `agent-lsp` trong thế giới tài liệu: **cùng ngôn ngữ Go, cùng mô hình MCP server, cùng binary tĩnh**. Nếu bạn muốn đi nhanh, có thể dùng `docgraph` làm thư viện hoặc MCP server độc lập, y như cách bạn cân nhắc `agent-lsp` cho code.
+
+### 4.2. `IWE` — knowledge graph từ Markdown, 14 MCP tool
+
+IWE biến thư mục Markdown thành knowledge graph, phơi bày **14 tool MCP** (`iwe_find`, `iwe_retrieve`, `iwe_create`, `iwe_extract`, `iwe_normalize`…). Đáng chú ý:
+
+- **Query language kiểu MongoDB** trên frontmatter và graph edge (`$includes`, `$includedBy`, `$references`, `$referencedBy`).
+- **Hai ranker hợp nhất**: fuzzy trên title/key + BM25 trên title/body, kết hợp Reciprocal Rank Fusion.
+- **Incremental index per edit**, graph trong bộ nhớ luôn đồng bộ với editor.
+- **Dry-run** cho các thao tác ghi (delete, query, rename, extract, inline) — đúng tinh thần speculative editing của `agent-lsp/pkg/session`.
+
+IWE mạnh về Markdown và knowledge graph; yếu hơn `docgraph` ở định dạng nhị phân (PDF, DOCX). Nếu kho của bạn chủ yếu Markdown/Obsidian-style, IWE là tham khảo rất sát.
+
+### 4.3. `StashBase` — local RAG layer, MCP server
+
+StashBase giữ nguồn sự thật ở file local, xử lý định dạng khó đọc, index, rồi phơi bày qua MCP. Kiến trúc: **browse → make readable → index → retrieve in agent**; agent-written files quay lại vòng lặp đó thành context cho lần sau. Điểm đáng học: **MCP là giao diện chính**, không phải filesystem — agent không cần quyền đọc file trực tiếp, chỉ cần gọi tool.
+
+---
+
+## 5. Tối ưu token cho tài liệu: khác code ở đâu?
+
+Với code, tiết kiệm token đến từ **precision** (chỉ đọc đúng symbol). Với tài liệu, tiết kiệm token đến từ **compilation + decision gate** — hai cơ chế khác hẳn.
+
+### 5.1. Knowledge compilation giảm token bằng cây điều hướng claim–evidence
+
+Nghiên cứu “Context as Infrastructure” đo được: một **navigation tree với lá là cặp claim–evidence** cắt token truy vấn **91% khi evidence đủ**, và chỉ **thêm 1,9% khi evidence không đủ** — trung bình giảm **38%**. Điểm hòa vốn là tỉ lệ evidence đủ chỉ **2%**, trong khi tỉ lệ đo được gần **43%**. Nghĩa là: nếu bạn xây được cây điều hướng tốt, lợi ích gần như chắc chắn dương trên mọi truy vấn.
+
+Cơ chế hoạt động: agent không nhận cả tài liệu, mà nhận **cây tóm tắt**; khi cần bằng chứng, nó đi xuống lá claim–evidence và chỉ nhận đúng đoạn trích. Đây là tương đương của “chỉ đọc thân hàm khi cần” trong thế giới code.
+
+### 5.2. Decision gate giảm latency
+
+Một **decision gate** quyết định có cần đọc sâu hay không cắt latency từ **140 giây xuống 30 giây**. Khi không có evidence, gate từ chối deep read và giảm token khoảng **30%**. Đây là thứ tương đương với “dead-code pruning” trong mô hình code: **cắt những nhánh truy vấn không thay đổi câu trả lời**.
+
+### 5.3. Bài học cho compactor của bạn
+
+Compactor cho tài liệu không nên chỉ nén JSON thành dòng — nó nên:
+- Trả về **cây điều hướng** thay vì danh sách chunk phẳng.
+- Gắn **claim–evidence pair** cho mỗi kết quả.
+- Có **gate** quyết định deep-read hay dừng.
+- Cache theo **content hash của tài liệu nguồn**, không theo path.
+
+---
+
+## 6. Mô hình hoàn chỉnh: Go + TypeScript + Document Intelligence
+
+| Khía cạnh | Code (agent-lsp) | Tài liệu (Document Intelligence) |
+|---|---|---|
+| **Lõi** | Go binary tĩnh | Go binary tĩnh |
+| **Client** | TypeScript agent + VSCode | TypeScript agent + VSCode |
+| **Backend engine** | `agent-lsp/pkg/lsp` → language server | `docgraph` / IWE / StashBase-style engine |
+| **Operation đọc** | definition, references, implementation, hover | locate, retrieve, impact, provenance, metadata |
+| **Graph** | call graph, reference graph | citation graph, governance graph, claim–evidence graph |
+| **Token optimization** | GCF compaction, cache, dead-code pruning | navigation tree, decision gate, claim–evidence leaves |
+| **Speculative** | `pkg/session` preview-before-apply | dry-run cho delete/rename/extract/inline |
+| **Transport** | MCP stdio (agent), WebSocket (editor) | MCP stdio (agent), WebSocket (editor) |
+| **Thư viện tham khảo** | `agent-lsp` (MIT, v0.30.x) | `docgraph` (Go, MCP), IWE, StashBase |
+
+**Cách triển khai thực dụng nhất:**
+
+1. **Bắt đầu bằng `docgraph` như MCP server độc lập** (tương đương Dạng B của agent-lsp). Nó đã có ingestion, SQLite FTS5, graph traversal, impact analysis, MCP tools, binary Go duy nhất. Bạn viết TypeScript agent kết nối qua MCP stdio và đo baseline token/latency.
+2. **Khi cần kiểm soát schema và tối ưu sâu**, chuyển sang **Dạng A**: dựng Go backend riêng, dùng `docgraph` làm thư viện hoặc tham khảo kiến trúc, tự xây seam 4–6 operation, compactor với navigation tree và decision gate.
+3. **Nếu kho chủ yếu Markdown**, IWE là tham khảo sát hơn về query language và incremental graph. **Nếu kho hỗn hợp PDF/DOCX/HTML**, `docgraph` phù hợp hơn vì ingestion đa định dạng và metadata extraction.
+
+---
+
+## 7. Tóm tắt
+
+LSP không dùng được cho tài liệu vì nó dựa trên AST và symbol table — thứ tài liệu không có. Nhưng **vai trò của nó vẫn cần được thay thế**: một lớp knowledge compilation biến tài liệu thô thành cấu trúc agent tiêu thụ được. Mô hình Go + TypeScript vẫn đúng; lớp giữa đổi từ `agent-lsp` sang **Document Intelligence Engine** (tham khảo `docgraph`, IWE, StashBase). Tối ưu token đổi từ “chỉ đọc đúng symbol” sang “**cây điều hướng claim–evidence + decision gate**” — với bằng chứng đo được là giảm trung bình 38% token và cắt latency từ 140 giây xuống 30 giây. Cách đi nhanh nhất là dùng `docgraph` làm MCP server độc lập trước, rồi chuyển dần sang backend Go riêng khi cần kiểm soát schema và compactor.
